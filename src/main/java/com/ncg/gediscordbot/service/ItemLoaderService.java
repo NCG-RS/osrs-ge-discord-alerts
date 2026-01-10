@@ -25,6 +25,9 @@ public class ItemLoaderService {
     @Autowired
     private ItemRepository itemRepository;
 
+    @Autowired
+    private GEPriceService gePriceService;
+
     /**
      * Load items from the HTML file on application startup
      */
@@ -100,9 +103,15 @@ public class ItemLoaderService {
 
             log.info("Item loading complete. Loaded: {}, Skipped (non-numeric IDs): {}", loadedCount, skippedCount);
 
+            // Invalidate the item cache so any in-memory cache will be refreshed
+            try {
+                gePriceService.invalidateItemCache();
+            } catch (Exception e) {
+                log.warn("Could not invalidate item cache after loading: {}", e.getMessage());
+            }
+
         } catch (Exception e) {
             log.error("Error loading items from HTML file", e);
         }
     }
 }
-

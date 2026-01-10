@@ -12,6 +12,17 @@ import org.springframework.web.reactive.function.client.WebClient;
 import org.springframework.web.reactive.function.client.WebClientRequestException;
 import reactor.core.publisher.Mono;
 
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Locale;
+import java.util.stream.Collectors;
+import com.ncg.gediscordbot.repository.ItemRepository;
+import com.ncg.gediscordbot.entity.Item;
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
+import java.time.Duration;
+
 /**
  * Service for fetching prices from the OSRS Grand Exchange API
  */
@@ -26,10 +37,26 @@ public class GEPriceService {
 
     private final WebClient webClient;
     private final ObjectMapper objectMapper;
+    private final ItemRepository itemRepository;
 
-    public GEPriceService(WebClient webClient) {
+    // Caffeine cache for item list
+    private final Cache<String, List<Item>> itemListCache = Caffeine.newBuilder()
+            .expireAfterWrite(Duration.ofHours(1))
+            .maximumSize(1)
+            .build();
+
+    private List<Item> getCachedItems() {
+        return itemListCache.get("all", k -> {
+            List<Item> all = itemRepository.findAll();
+            log.debug("Loaded {} items into Caffeine cache", all.size());
+            return new ArrayList<>(all);
+        });
+    }
+
+    public GEPriceService(WebClient webClient, ItemRepository itemRepository) {
         this.webClient = webClient;
         this.objectMapper = new ObjectMapper();
+        this.itemRepository = itemRepository;
     }
 
     /**
@@ -202,43 +229,35 @@ public class GEPriceService {
     }
 
     /**
-     * Fetch the item ID by item name from the OSRS API
+     * Fetch the item ID by item name from the local DB (exact or fuzzy).
      *
      * @param itemName The name of the item to search for
      * @return The item ID, or null if not found
      */
     public Integer fetchItemIdByName(String itemName) {
         try {
-            String url = "https://prices.runescape.wiki/api/v1/osrs/mapping";
-            String response = getStringResponseWithRetries(url, 3, 500);
+            if (itemName == null || itemName.isBlank()) return null;
 
-             if (response == null) {
-                 log.warn("No response from item mapping API");
-                 return null;
-             }
+            // Try exact DB lookup first (stored names are lower-case in this app)
+            var itemOpt = itemRepository.findByItemName(itemName.toLowerCase());
+            if (itemOpt.isPresent()) {
+                return itemOpt.get().getId();
+            }
 
-             JsonNode mapping = objectMapper.readTree(response);
+            // Fallback: fuzzy search the DB for similar names and return the best match
+            List<ItemMatch> candidates = searchItemByName(itemName, 1);
+            if (candidates.isEmpty()) {
+                log.warn("Item '{}' not found in local DB mapping", itemName);
+                return null;
+            }
 
-             // Search through the mapping for the item name
-             java.util.Iterator<java.util.Map.Entry<String, JsonNode>> fields = mapping.fields();
-             while (fields.hasNext()) {
-                 java.util.Map.Entry<String, JsonNode> entry = fields.next();
-                 JsonNode itemNode = entry.getValue();
-                 String name = itemNode.get("name").asText();
+            return candidates.get(0).getId();
 
-                 if (name.equalsIgnoreCase(itemName)) {
-                     return Integer.parseInt(entry.getKey());
-                 }
-             }
-
-             log.warn("Item '{}' not found in mapping", itemName);
-             return null;
-
-         } catch (Exception e) {
-             log.error("Error fetching item ID for item name '{}': {}", itemName, e.getMessage(), e);
-             return null;
-         }
-     }
+        } catch (Exception e) {
+            log.error("Error fetching item ID for item name '{}': {}", itemName, e.getMessage(), e);
+            return null;
+        }
+    }
 
      /**
       * Fetch an icon URL (prefer large) for an item from the Old School RuneScape item DB.
@@ -274,5 +293,111 @@ public class GEPriceService {
              return null;
          }
      }
- }
 
+     /**
+      * Simple DTO for search results
+      */
+     public static class ItemMatch {
+         private final Integer id;
+         private final String name;
+         private final int distance;
+
+         public ItemMatch(Integer id, String name, int distance) {
+             this.id = id;
+             this.name = name;
+             this.distance = distance;
+         }
+
+         public Integer getId() { return id; }
+         public String getName() { return name; }
+         public int getDistance() { return distance; }
+     }
+
+     private String normalizeName(String s) {
+         if (s == null) return "";
+         String lower = s.toLowerCase(Locale.ROOT);
+         // Remove common punctuation that users may omit or write differently
+         // Keep alphanumerics and parentheses and spaces
+         String cleaned = lower.replaceAll("[#\\[\\]\",.!?\\/:;\\\\]|\\u00A0", "");
+         cleaned = cleaned.replaceAll("[^a-z0-9() ]+", "");
+         cleaned = cleaned.replaceAll("\\s+", " ").trim();
+         return cleaned;
+     }
+
+     private int levenshteinDistance(String a, String b) {
+         if (a == null) a = "";
+         if (b == null) b = "";
+         int n = a.length();
+         int m = b.length();
+         if (n == 0) return m;
+         if (m == 0) return n;
+         int[] prev = new int[m + 1];
+         int[] cur = new int[m + 1];
+         for (int j = 0; j <= m; j++) prev[j] = j;
+         for (int i = 1; i <= n; i++) {
+             cur[0] = i;
+             char ai = a.charAt(i - 1);
+             for (int j = 1; j <= m; j++) {
+                 int cost = (ai == b.charAt(j - 1)) ? 0 : 1;
+                 cur[j] = Math.min(Math.min(cur[j - 1] + 1, prev[j] + 1), prev[j - 1] + cost);
+             }
+             int[] tmp = prev; prev = cur; cur = tmp;
+         }
+         return prev[m];
+     }
+
+     /**
+      * Search the local DB for similar item names. Returns up to maxResults matches sorted by similarity.
+      */
+     public List<ItemMatch> searchItemByName(String query, int maxResults) {
+         try {
+             if (query == null || query.isBlank()) return List.of();
+
+             String qnorm = normalizeName(query);
+
+             List<ItemMatch> matches = new ArrayList<>();
+
+             List<Item> cachedItems = getCachedItems();
+
+             for (Item dbItem : cachedItems) {
+                 String name = dbItem.getItemName();
+                 String nname = normalizeName(name);
+
+                 // Exact normalized match
+                 if (nname.equals(qnorm)) {
+                     matches.add(new ItemMatch(dbItem.getId(), name, 0));
+                     continue;
+                 }
+
+                 // substring containment (preferred)
+                 if (nname.contains(qnorm) || qnorm.contains(nname)) {
+                     int dist = levenshteinDistance(nname, qnorm);
+                     matches.add(new ItemMatch(dbItem.getId(), name, dist));
+                     continue;
+                 }
+
+                 // compute distance and add if reasonably close
+                 int dist = levenshteinDistance(nname, qnorm);
+                 int thresh = Math.max(1, Math.min(5, qnorm.length() / 4)); // adaptive threshold
+                 if (dist <= thresh) {
+                     matches.add(new ItemMatch(dbItem.getId(), name, dist));
+                 }
+             }
+
+             // Sort: exact (distance 0) first, then lower distance, then name length diff
+             return matches.stream()
+                     .sorted(Comparator.comparingInt(ItemMatch::getDistance)
+                             .thenComparing(m -> Math.abs(normalizeName(m.getName()).length() - qnorm.length())))
+                     .limit(maxResults)
+				 .toList();
+         } catch (Exception e) {
+             log.error("Error searching DB mapping for '{}': {}", query, e.getMessage(), e);
+             return List.of();
+         }
+     }
+	 public void invalidateItemCache() {
+		 itemListCache.invalidateAll();
+		 log.debug("Invalidated Caffeine item cache");
+}
+
+ }

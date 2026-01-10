@@ -9,6 +9,8 @@ import com.ncg.gediscordbot.service.GEPriceService;
 import lombok.extern.slf4j.Slf4j;
 import net.dv8tion.jda.api.Permission;
 import net.dv8tion.jda.api.EmbedBuilder;
+import net.dv8tion.jda.api.interactions.components.selections.StringSelectMenu;
+import net.dv8tion.jda.api.events.interaction.component.StringSelectInteractionEvent;
 import net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEvent;
 import net.dv8tion.jda.api.hooks.ListenerAdapter;
 import net.dv8tion.jda.api.interactions.commands.DefaultMemberPermissions;
@@ -41,10 +43,12 @@ public class SlashCommandListener extends ListenerAdapter {
     @Autowired
     private GEPriceService gePriceService;
 
-	public CommandListUpdateAction buildSlashCommands(JDA jda) {
-		CommandListUpdateAction commands = jda.updateCommands();
-		return registerSlashCommands(commands);
-	}
+    private static final String PRICECHECK_SELECT_PREFIX = "pricecheck_select:";
+
+    public CommandListUpdateAction buildSlashCommands(JDA jda) {
+        CommandListUpdateAction commands = jda.updateCommands();
+        return registerSlashCommands(commands);
+    }
 
     /**
      * Register all slash commands when the bot is ready
@@ -128,17 +132,40 @@ public class SlashCommandListener extends ListenerAdapter {
             Integer itemId = null;
             var itemOpt = itemRepository.findByItemName(itemName.toLowerCase());
             if (itemOpt.isPresent()) {
-				Item item = itemOpt.get();
-				item.setActive(true);
+                Item item = itemOpt.get();
+                item.setActive(true);
                 itemId = item.getId();
             } else {
-                // Fallback: fetch item id via GE mapping service
-                itemId = gePriceService.fetchItemIdByName(itemName);
-                if (itemId == null) {
+                // Fallback: search local DB fuzzily for up to 5 candidates and present choices if ambiguous
+                List<GEPriceService.ItemMatch> candidates = gePriceService.searchItemByName(itemName, 5);
+                if (candidates.isEmpty()) {
                     event.reply("❌ Item '" + itemName + "' not found.").setEphemeral(true).queue();
                     return;
                 }
-            }
+
+                if (candidates.size() == 1) {
+                    itemId = candidates.get(0).getId();
+                } else {
+                    // Multiple candidates - present interactive select menu scoped to this user
+                    String selectId = PRICECHECK_SELECT_PREFIX + event.getUser().getId();
+                    StringSelectMenu.Builder menuBuilder = StringSelectMenu.create(selectId)
+                            .setPlaceholder("Select the item you meant")
+                            .setRequiredRange(1, 1);
+                    for (GEPriceService.ItemMatch m : candidates) {
+                        String label = m.getName();
+                        String value = String.valueOf(m.getId());
+                        String description = "ID: " + value;
+                        menuBuilder.addOption(label, value, description);
+                    }
+                    StringSelectMenu menu = menuBuilder.build();
+
+                    event.reply("I found multiple items matching '" + itemName + "' — please choose the intended item from the menu below.")
+                            .addActionRow(menu)
+                            .setEphemeral(true)
+                            .queue();
+                    return;
+                }
+             }
 
             GePriceInfo gePriceInfo = gePriceService.fetchLatestPrice(itemId);
             if (gePriceInfo == null) {
@@ -166,7 +193,7 @@ public class SlashCommandListener extends ListenerAdapter {
             String iconUrl = gePriceService.fetchItemIconUrl(itemId);
 
             EmbedBuilder eb = new EmbedBuilder();
-            eb.setTitle(itemName);
+            eb.setTitle(itemName + " (ID: " + itemId + ")");
             eb.setDescription(sb.toString());
             if (iconUrl != null && !iconUrl.isEmpty()) {
                 eb.setThumbnail(iconUrl);
@@ -176,6 +203,62 @@ public class SlashCommandListener extends ListenerAdapter {
         } catch (Exception e) {
             log.error("Error handling pricecheck command", e);
             event.reply("❌ An error occurred while processing your request.").setEphemeral(true).queue();
+        }
+    }
+
+    @Override
+    public void onStringSelectInteraction(@NotNull StringSelectInteractionEvent event) {
+        try {
+            String compId = event.getComponentId();
+            if (!compId.startsWith(PRICECHECK_SELECT_PREFIX)) return; // not ours
+
+            String userId = compId.substring(PRICECHECK_SELECT_PREFIX.length());
+            if (!event.getUser().getId().equals(userId)) {
+                event.reply("This selection is not for you.").setEphemeral(true).queue();
+                return;
+            }
+
+            List<String> values = event.getValues();
+            if (values.isEmpty()) {
+                event.reply("No selection made.").setEphemeral(true).queue();
+                return;
+            }
+
+            Integer itemId = Integer.parseInt(values.get(0));
+            var itemOpt = itemRepository.findById(itemId);
+            String itemName = itemOpt.map(Item::getItemName).orElse("Item " + itemId);
+
+            GePriceInfo gePriceInfo = gePriceService.fetchLatestPrice(itemId);
+            if (gePriceInfo == null) {
+                event.reply("❌ Could not fetch price for item: " + itemName).setEphemeral(true).queue();
+                return;
+            }
+
+            DateTimeFormatter fmt = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+            NumberFormat nf = NumberFormat.getIntegerInstance();
+
+            StringBuilder sb = new StringBuilder();
+            String buyPriceStr = gePriceInfo.getBuyPrice() != 0 ? nf.format(gePriceInfo.getBuyPrice()) + " gp" : "n/a";
+            String sellPriceStr = gePriceInfo.getSellPrice() != 0 ? nf.format(gePriceInfo.getSellPrice()) + " gp" : "n/a";
+
+            sb.append("• Buy: **").append(buyPriceStr).append("** at ")
+                    .append(gePriceInfo.getBuyPriceTime() != null ? gePriceInfo.getBuyPriceTime().format(fmt) : "n/a").append("\n");
+            sb.append("• Sell: **").append(sellPriceStr).append("** at ")
+                    .append(gePriceInfo.getSellPriceTime() != null ? gePriceInfo.getSellPriceTime().format(fmt) : "n/a");
+
+            sb.append("\n\n");
+            sb.append("🔗 GE-Tracker: https://www.ge-tracker.com/item/").append(itemId);
+
+            String iconUrl = gePriceService.fetchItemIconUrl(itemId);
+            EmbedBuilder eb = new EmbedBuilder();
+            eb.setTitle(itemName + " (ID: " + itemId + ")");
+            eb.setDescription(sb.toString());
+            if (iconUrl != null && !iconUrl.isEmpty()) eb.setThumbnail(iconUrl);
+
+            event.replyEmbeds(eb.build()).setEphemeral(true).queue();
+        } catch (Exception e) {
+            log.error("Error handling select menu interaction", e);
+            if (!event.isAcknowledged()) event.reply("❌ An error occurred while processing your selection.").setEphemeral(true).queue();
         }
     }
 
@@ -221,6 +304,11 @@ public class SlashCommandListener extends ListenerAdapter {
             Item item = itemOpt.get();
 			item.setActive(true);
 			itemRepository.save(item);
+            try {
+                gePriceService.invalidateItemCache();
+            } catch (Exception ignore) {
+                log.warn("Failed to invalidate item cache after save: {}", ignore.getMessage());
+            }
             PriceTarget.TargetType targetType = PriceTarget.TargetType.valueOf(targetTypeStr);
 
             PriceTarget priceTarget = PriceTarget.builder()
